@@ -219,3 +219,69 @@ def test_unit_tests_cannot_make_real_network_requests():
     client = DiffioClient("diffio_contract_test_key")
     with pytest.raises(RuntimeError, match="Blocked real network request"):
         client.models.list()
+
+
+def test_status_tuples_match_class_docstrings_and_generation_is_finished():
+    for cls, statuses in (
+        (types.Project, types.ProjectStatus),
+        (types.Generation, types.GenerationStatus),
+        (types.GenerationExport, types.ExportStatus),
+    ):
+        doc = cls.__doc__ or ""
+        missing = [status for status in statuses if status not in doc]
+        assert not missing, f"{cls.__name__}.__doc__ is missing status value(s): {missing}"
+
+    for status in types.GenerationStatus:
+        gen = types.Generation({"id": "g", "status": status})
+        expected_finished = status not in ("queued", "processing")
+        assert gen.is_finished is expected_finished, (
+            f"Generation(status={status!r}).is_finished was {gen.is_finished}, expected {expected_finished}"
+        )
+
+
+def test_id_resource_methods_reject_blank_ids():
+    client = DiffioClient("diffio_contract_test_key")
+    blank_calls = [
+        lambda blank: client.projects.get(blank),
+        lambda blank: client.projects.delete(blank),
+        lambda blank: client.projects.reopen_upload(blank),
+        lambda blank: client.projects.complete_upload(blank),
+        lambda blank: client.generations.list(blank),
+        lambda blank: client.generations.create(blank, model="diffio-flash"),
+        lambda blank: client.generations.get(blank, "gen_1"),
+        lambda blank: client.generations.get("proj_1", blank),
+        lambda blank: client.generations.media(blank, "gen_1"),
+        lambda blank: client.generations.media("proj_1", blank),
+        lambda blank: client.mix.get(blank, "gen_1"),
+        lambda blank: client.mix.get("proj_1", blank),
+        lambda blank: client.exports.get("proj_1", "gen_1", blank),
+        lambda blank: client.transcripts.get(blank, "gen_1"),
+        lambda blank: client.assistant.get_turn("proj_1", "gen_1", blank),
+        lambda blank: client.shares.get(blank),
+        lambda blank: client.shares.get_public(blank),
+    ]
+    for call in blank_calls:
+        for blank in ("", "   ", None):
+            with pytest.raises(ValueError):
+                call(blank)
+
+
+def test_fake_api_idempotency_enforces_end_user_scope_and_conflict():
+    from diffio import DiffioApiError
+    from fake_api import API, FakeDiffioApi
+
+    fake = FakeDiffioApi(api_key="k")
+    client = DiffioClient("k", base_url=API, http_client=fake.http_client())
+
+    p1 = client.projects.create(file_name="a.mp3", end_user="user-1", idempotency_key="shared-key")
+    p2 = client.projects.create(file_name="b.mp3", end_user="user-2", idempotency_key="shared-key")
+    assert p1.id != p2.id
+
+    g1 = client.generations.create(p1.id, model="diffio-flash", end_user="user-1", idempotency_key="gen-key")
+    g1_replay = client.generations.create(p1.id, model="diffio-flash", end_user="user-1", idempotency_key="gen-key")
+    assert g1_replay.id == g1.id
+
+    with pytest.raises(DiffioApiError) as conflict:
+        client.generations.create(p1.id, model="diffio-pro", end_user="user-1", idempotency_key="gen-key")
+    assert (conflict.value.status, conflict.value.code) == (409, "idempotency_key_conflict")
+

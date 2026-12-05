@@ -101,6 +101,32 @@ class FakeDiffioApi:
     def _end_user(self, request):
         return request.headers.get("Diffio-End-User")
 
+    def _idempotency_lookup(self, request, namespace, fingerprint):
+        """Look up an Idempotency-Key scoped by (namespace, end_user, key).
+
+        Returns (stored_value, conflict_response): conflict_response is a 409 httpx.Response when the key
+        was reused with a different fingerprint, else None; stored_value is the recorded value on replay.
+        """
+        key = request.headers.get("Idempotency-Key")
+        if not key:
+            return None, None
+        scope = (namespace, self._end_user(request), key)
+        if scope not in self.idempotency:
+            return None, None
+        value, seen = self.idempotency[scope]
+        if seen != fingerprint:
+            return None, error(
+                409,
+                "idempotency_key_conflict",
+                "Idempotency-Key was already used for a different request.",
+            )
+        return value, None
+
+    def _idempotency_store(self, request, namespace, fingerprint, value):
+        key = request.headers.get("Idempotency-Key")
+        if key:
+            self.idempotency[(namespace, self._end_user(request), key)] = (value, fingerprint)
+
     def _api(self, request, method, path, query, body):
         if path == "/models" and method == "GET":
             return httpx.Response(200, json={"object": "list", "data": MODELS, "next_cursor": None})
@@ -171,19 +197,17 @@ class FakeDiffioApi:
                     gen["status"], gen["stage"] = "processing", "preparing"
             return httpx.Response(200, json=self._project(project))
         if rest == "/generations" and method == "POST":
-            key = request.headers.get("Idempotency-Key")
             fingerprint = json.dumps(body, sort_keys=True)
-            if key and ("gen", pid, key) in self.idempotency:
-                gid, seen = self.idempotency[("gen", pid, key)]
-                if seen != fingerprint:
-                    return error(409, "idempotency_key_conflict", "idempotencyKey was already used.")
-                return httpx.Response(201, json=self._generation(self.generations[gid]))
+            replayed_gid, conflict = self._idempotency_lookup(request, ("gen", pid), fingerprint)
+            if conflict is not None:
+                return conflict
+            if replayed_gid is not None:
+                return httpx.Response(201, json=self._generation(self.generations[replayed_gid]))
             if body.get("model") not in SERVED:
                 return error(400, "unknown_model", f"{body.get('model')} is not a Diffio model. See GET /v2/models.",
                              {"field": "model", "models": [m["id"] for m in MODELS]})
             gen = self._new_generation(project, body)
-            if key:
-                self.idempotency[("gen", pid, key)] = (gen["id"], fingerprint)
+            self._idempotency_store(request, ("gen", pid), fingerprint, gen["id"])
             return httpx.Response(201, json=self._generation(gen))
         if rest == "/generations" and method == "GET":
             return self._list(self._gens(pid), query, self._generation)
@@ -226,10 +250,17 @@ class FakeDiffioApi:
             return httpx.Response(200, json=dict(base, object="transcript_edit_estimate", edit_count=1, max_windows=1,
                                                  window_seconds=30, max_billable_seconds=30))
         if rest == "/edits" and method == "POST":
+            fingerprint = json.dumps(body, sort_keys=True)
+            replayed_eid, conflict = self._idempotency_lookup(request, ("edit", pid, gid), fingerprint)
+            if conflict is not None:
+                return conflict
+            if replayed_eid is not None:
+                return httpx.Response(201, json=self._generation(self.generations[replayed_eid]))
             edit = self._new_generation(project, {"model": gen["requested_model"], "label": "Transcript edit"})
             edit.update(kind="edit", source_generation_id=gid, edit={"edit_count": 1, "max_windows": 1, "windows": 1,
                         "windows_done": 0, "ranges": [{"start": 0.5, "end": 1.0}], "billable_seconds": None,
                         "cut_seconds": 0, "request_id": body.get("request_id"), "language": "en", "tighten": None})
+            self._idempotency_store(request, ("edit", pid, gid), fingerprint, edit["id"])
             return httpx.Response(201, json=self._generation(edit))
         if rest == "/mix" and method == "GET":
             return httpx.Response(200, json=self.mixes.get(gid) or dict(base, object="generation_mix", background_gain=0,
@@ -351,14 +382,12 @@ class FakeDiffioApi:
                          {"field": "end_user"})
         if not body.get("file_name"):
             return error(400, "missing_field", "file_name is required.", {"field": "file_name"})
-        key = request.headers.get("Idempotency-Key")
         fingerprint = json.dumps(body, sort_keys=True)
-        scope = ("project", self._end_user(request), key)
-        if key and scope in self.idempotency:
-            pid, seen = self.idempotency[scope]
-            if seen != fingerprint:
-                return error(409, "idempotency_key_conflict", "Idempotency-Key was already used for a different request.")
-            project = self.projects[pid]
+        replayed_pid, conflict = self._idempotency_lookup(request, "project", fingerprint)
+        if conflict is not None:
+            return conflict
+        if replayed_pid is not None:
+            project = self.projects[replayed_pid]
             return httpx.Response(201, json=self._project(project, upload=project["status"] == "awaiting_upload"))
         pid = str(uuid.uuid4())
         project = {"id": pid, "status": "awaiting_upload", "file_name": body["file_name"],
@@ -367,8 +396,7 @@ class FakeDiffioApi:
                    "end_user": self._end_user(request), "metadata": body.get("metadata") or {},
                    "created_at": TS, "seq": len(self.projects)}
         self.projects[pid] = project
-        if key:
-            self.idempotency[scope] = (pid, fingerprint)
+        self._idempotency_store(request, "project", fingerprint, pid)
         if body.get("generation"):
             gen = self._new_generation(project, body["generation"])
             gen.update(status="queued", stage="pending")
