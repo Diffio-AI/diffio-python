@@ -84,13 +84,17 @@ def test_api_key_comes_from_env(monkeypatch, fake):
     assert fake.last().headers["Authorization"] == f"Bearer {KEY}"
 
 
-def test_requests_name_the_sdk(client, fake):
+@pytest.mark.parametrize("version", [diffio.__version__, "1.2.34"])
+def test_requests_name_the_sdk(fake, monkeypatch, version):
+    # The release workflow stamps the package version before testing the SDK.
+    monkeypatch.setattr(diffio, "__version__", version)
+    client = DiffioClient(KEY, base_url=API, http_client=fake.http_client())
     client.projects.list()
     headers = fake.last().headers
-    assert headers["User-Agent"] == f"diffio-python/{diffio.__version__}"
+    assert headers["User-Agent"] == f"diffio-python/{version}"
     assert headers["X-Diffio-SDK-Language"] == "Python"
     assert headers["X-Diffio-SDK-Name"] == "diffio"
-    assert headers["X-Diffio-SDK-Version"] == diffio.__version__ == "1.0.0"
+    assert headers["X-Diffio-SDK-Version"] == version
 
 
 def test_request_options_add_headers_and_override_key(fake):
