@@ -34,119 +34,38 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Test package comparison
+        run: python -m unittest discover -s scripts
+
       - name: Install development tools
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.txt
 
-      - name: Decide version
-        id: version
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          import re
-          import urllib.request
-          import tomllib
-          from pathlib import Path
-
-          data = tomllib.loads(Path("pyproject.toml").read_text())
-          name = data["project"]["name"]
-          current = data["project"]["version"]
-
-          def parse(value: str) -> list[int]:
-              core = value.split("-", 1)[0].split("+", 1)[0]
-              parts = [int(part) for part in core.split(".") if part.isdigit()]
-              while len(parts) < 3:
-                  parts.append(0)
-              return parts[:3]
-
-          def compare(left: str, right: str) -> int:
-              a = parse(left)
-              b = parse(right)
-              for i in range(3):
-                  if a[i] > b[i]:
-                      return 1
-                  if a[i] < b[i]:
-                      return -1
-              return 0
-
-          def bump_patch(value: str) -> str:
-              major, minor, patch = parse(value)
-              return f"{major}.{minor}.{patch + 1}"
-
-          url = f"https://pypi.org/pypi/{name}/json"
-          try:
-              with urllib.request.urlopen(url, timeout=10) as resp:
-                  payload = json.loads(resp.read().decode("utf-8"))
-              published = payload.get("info", {}).get("version")
-          except Exception:
-              published = None
-
-          next_version = current
-          bump_needed = False
-          if published:
-              comparison = compare(current, published)
-              if comparison <= 0:
-                  next_version = bump_patch(current if comparison == 0 else published)
-                  bump_needed = True
-
-          publish = (published is None) or (compare(next_version, published) > 0 if published else True)
-
-          output = os.environ.get("GITHUB_OUTPUT")
-          if output:
-              with open(output, "a", encoding="utf-8") as handle:
-                  handle.write(f"current_version={current}\n")
-                  handle.write(f"published_version={published or ''}\n")
-                  handle.write(f"next_version={next_version}\n")
-                  handle.write(f"bump_needed={'true' if bump_needed else 'false'}\n")
-                  handle.write(f"publish={'true' if publish else 'false'}\n")
-          PY
-
-      - name: Sync version files
-        env:
-          NEXT_VERSION: ${{ steps.version.outputs.next_version }}
-        run: |
-          python - <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          next_version = os.environ.get("NEXT_VERSION")
-          if not next_version:
-              raise SystemExit(0)
-
-          pyproject_path = Path("pyproject.toml")
-          pyproject_text = pyproject_path.read_text()
-          updated_pyproject = re.sub(
-              r'(?m)^version = "[^"]+"',
-              f'version = "{next_version}"',
-              pyproject_text,
-              count=1,
-          )
-          if updated_pyproject != pyproject_text:
-              pyproject_path.write_text(updated_pyproject)
-
-          init_path = Path("src/diffio/__init__.py")
-          if init_path.exists():
-              init_text = init_path.read_text()
-              updated_init = re.sub(
-                  r'(?m)^__version__ = "[^"]+"',
-                  f'__version__ = "{next_version}"',
-                  init_text,
-                  count=1,
-              )
-              if updated_init != init_text:
-                  init_path.write_text(updated_init)
-          PY
+      - name: Build and compare with PyPI
+        id: package
+        run: python scripts/prepare_release.py
 
       - name: Test
         run: python -m pytest tests
 
-      - name: Build
-        if: ${{ steps.version.outputs.publish == 'true' }}
-        run: python -m build
+      - name: Build release distributions
+        if: steps.package.outputs.release != ''
+        run: |
+          python -m build
+          python -m twine check dist/*
 
       - name: Publish to PyPI
-        if: ${{ steps.version.outputs.publish == 'true' }}
+        if: steps.package.outputs.release != ''
         uses: pypa/gh-action-pypi-publish@release/v1
+
+      - name: Summary
+        env:
+          BASELINE: ${{ steps.package.outputs.baseline }}
+          RELEASE: ${{ steps.package.outputs.release }}
+        run: |
+          if [[ -n "$RELEASE" ]]; then
+            echo "Published diffio $RELEASE to PyPI (changed since $BASELINE)."
+          else
+            echo "Wheel and source unchanged from diffio $BASELINE on PyPI. Skipped publishing."
+          fi >> "$GITHUB_STEP_SUMMARY"
